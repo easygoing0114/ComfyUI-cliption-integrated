@@ -114,13 +114,18 @@ class CLIPtionModel(nn.Module):
         # so load a copy from the CLIPtion safetensors file instead
         self.text_projection = nn.Linear(768, 768, bias=False)
 
-        # create caption decoder
-        self.captioner = Captioner(config, 1024, self.tokenizer.vocab_size)
-
         # use CLIP's token embeddings for output projection
+        # ComfyUI's CLIPTokenizer has no vocab_size / bos_token_id / eos_token_id,
+        # so take them from the embedding table and the empty-string encoding
         clip_embed_weight = self.text_model.embeddings.token_embedding.weight
+        self.vocab_size = clip_embed_weight.shape[0]
+        self.bos_token_id, self.eos_token_id = self.tokenizer("")["input_ids"]
+
+        # create caption decoder
+        self.captioner = Captioner(config, 1024, self.vocab_size)
+
         self.output_projection = nn.Linear(
-            self.captioner.hidden_dim, self.tokenizer.vocab_size, bias=False
+            self.captioner.hidden_dim, self.vocab_size, bias=False
         )
         self.output_projection.weight = nn.Parameter(clip_embed_weight.clone())
 
@@ -153,7 +158,9 @@ class CLIPtionModel(nn.Module):
         captioner = self.captioner
         token_embedding = self.text_model.embeddings.token_embedding
         pos_embedding = self.text_model.embeddings.position_embedding
-        vocab_size = tokenizer.vocab_size
+        vocab_size = self.vocab_size
+        bos_token_id = self.bos_token_id
+        eos_token_id = self.eos_token_id
 
         # project image features
         # determine dtype from captioner weights to handle FP32 models correctly
@@ -163,7 +170,7 @@ class CLIPtionModel(nn.Module):
 
         # start with beam_width copies of BOS token
         current_tokens = torch.full(
-            (beam_width, 1), tokenizer.bos_token_id, dtype=torch.long, device=device
+            (beam_width, 1), bos_token_id, dtype=torch.long, device=device
         )
         scores = torch.zeros(beam_width, device=device)
 
@@ -197,10 +204,10 @@ class CLIPtionModel(nn.Module):
                 next_scores = scores.unsqueeze(1) + log_probs.squeeze(1)
 
                 # force sequences to continue EOS after first one
-                prev_is_eos = current_tokens[:, -1] == tokenizer.eos_token_id
+                prev_is_eos = current_tokens[:, -1] == eos_token_id
                 vocab_mask = torch.zeros_like(next_scores)
                 vocab_mask[prev_is_eos] = float("-inf")
-                vocab_mask[prev_is_eos, tokenizer.eos_token_id] = 0
+                vocab_mask[prev_is_eos, eos_token_id] = 0
                 next_scores = next_scores + vocab_mask
 
                 # pick top beam_width sequences
@@ -214,12 +221,15 @@ class CLIPtionModel(nn.Module):
                 )
 
             # check if all beams ended with EOS
-            if (current_tokens[:, -1] == tokenizer.eos_token_id).all():
+            if (current_tokens[:, -1] == eos_token_id).all():
                 break
 
         # add final EOS token
         current_tokens = torch.cat(
-            [current_tokens, torch.full((beam_width, 1), tokenizer.eos_token_id, device=device)],
+            [
+                current_tokens,
+                torch.full((beam_width, 1), eos_token_id, dtype=torch.long, device=device),
+            ],
             dim=1,
         )
 
@@ -228,10 +238,10 @@ class CLIPtionModel(nn.Module):
         for idx in range(beam_width):
             tokens = current_tokens[idx]
             # trim everything after the first EOS token (inclusive) before decoding
-            eos_positions = (tokens == tokenizer.eos_token_id).nonzero(as_tuple=True)[0]
+            eos_positions = (tokens == eos_token_id).nonzero(as_tuple=True)[0]
             if len(eos_positions) > 0:
                 tokens = tokens[: eos_positions[0]]
-            text = tokenizer.decode(tokens, skip_special_tokens=True, clean_up_tokenization_spaces=True)
+            text = tokenizer.decode(tokens.tolist(), skip_special_tokens=True)
             text = _fix_punctuation_spacing(text)
             text_embeds = self._text_to_embed(text, device)
             clip_sim = torch.sum(image_embed * text_embeds, dim=-1)[0]
